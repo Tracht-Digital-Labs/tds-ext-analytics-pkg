@@ -6,6 +6,7 @@ export const SITES: ReadonlyArray<{ key: string; label: string }> = [
   { key: "blog", label: "Blog" },
   { key: "tools", label: "Tools" },
   { key: "shop", label: "Shop" },
+  { key: "freelance", label: "Freelance" },
   { key: "auth", label: "Login" },
 ];
 

@@ -101,6 +101,8 @@ final class SupportTest extends TestCase
     {
         self::assertSame('landing', Sites::forHost('tracht-digital.de'));
         self::assertSame('blog', Sites::forHost('BLOG.tracht-digital.de'));
+        self::assertSame('freelance', Sites::forHost('freelance.tracht-digital.de'));
+        self::assertTrue(Sites::isSite('freelance'));
         self::assertNull(Sites::forHost('evil.example'));
         self::assertSame('shop', Sites::forHost('localhost', "127.0.0.1=blog\nlocalhost=shop"));
         self::assertNull(Sites::forHost('localhost', 'localhost=unknown'));
