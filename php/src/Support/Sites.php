@@ -20,6 +20,7 @@ final class Sites
         'tools' => 'Tools',
         'auth' => 'Login',
         'shop' => 'Shop',
+        'freelance' => 'Freelance',
     ];
 
     /** @var array<string, string> production host → site id */
@@ -30,6 +31,7 @@ final class Sites
         'tools.tracht-digital.de' => 'tools',
         'auth.tracht-digital.de' => 'auth',
         'shop.tracht-digital.de' => 'shop',
+        'freelance.tracht-digital.de' => 'freelance',
     ];
 
     public static function isSite(string $site): bool
