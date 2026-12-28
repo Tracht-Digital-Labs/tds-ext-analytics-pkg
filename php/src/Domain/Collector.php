@@ -48,9 +48,8 @@ final class Collector
                 $exit = $e['p'];
             }
             if ($e['t'] === 'exit') {
-                // Engaged time is a property of the visit, not a row of its own.
+                // Counted on the visit and kept as a row: the time spent per page.
                 $duration += (int) $e['n'];
-                continue;
             }
             $rows[] = $e;
         }

@@ -58,6 +58,12 @@ final class Sites
         return self::HOSTS[$host] ?? null;
     }
 
+    /** Where a site lives, for links to its pages. */
+    public static function originOf(string $site): string
+    {
+        return 'https://' . array_search($site, self::HOSTS, true);
+    }
+
     /** Host part of an `Origin` or `Referer` header value. */
     public static function hostOf(string $url): string
     {

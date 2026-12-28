@@ -36,7 +36,7 @@ final class Metrics
     ];
 
     /**
-     * @var array<string, array{0: 'session'|'event'|'special', 1: string, 2: string, 3?: string}>
+     * @var array<string, array{0: 'session'|'event'|'visit_event'|'special', 1: string, 2: string, 3?: string}>
      *      "metric.dim" → [table, key expression, aggregate, extra WHERE]
      */
     private const DEFS = [
@@ -52,6 +52,19 @@ final class Metrics
         'pageviews.all' => ['event', "''", 'COUNT(*)', "e.type = 'pageview'"],
         'pageviews.day' => ['event', 'e.day', 'COUNT(*)', "e.type = 'pageview'"],
         'pageviews.path' => ['event', 'e.path', 'COUNT(*)', "e.type = 'pageview'"],
+        // Engaged time per page. Its average divides by `timed`, not by the
+        // views: not every view reports a time, and older days have none.
+        'visits.path' => ['event', 'e.path', 'COUNT(DISTINCT e.session_id)', "e.type = 'pageview'"],
+        'duration.path' => ['event', 'e.path', 'SUM(e.value)', "e.type = 'exit'"],
+        'timed.path' => ['event', 'e.path', 'COUNT(DISTINCT e.session_id)', "e.type = 'exit'"],
+        // "value|path": what the visits that saw a page have in common. Values
+        // are cut to 54 characters, so that the key fits `dkey` with any path.
+        'channel.path' => ['visit_event', "CONCAT(s.channel, '|', e.path)", 'COUNT(DISTINCT e.session_id)', "e.type = 'pageview'"],
+        'ref.path' => ['visit_event', "CONCAT(LEFT(s.ref_domain, 54), '|', e.path)", 'COUNT(DISTINCT e.session_id)', "e.type = 'pageview' AND s.ref_domain IS NOT NULL"],
+        'country.path' => ['visit_event', "CONCAT(COALESCE(s.country, ''), '|', e.path)", 'COUNT(DISTINCT e.session_id)', "e.type = 'pageview'"],
+        'device.path' => ['visit_event', "CONCAT(s.device, '|', e.path)", 'COUNT(DISTINCT e.session_id)', "e.type = 'pageview'"],
+        'cta.path' => ['event', "CONCAT(LEFT(e.target, 54), '|', e.path)", 'COUNT(*)', "e.type = 'click'"],
+        'outbound.path' => ['event', "CONCAT(LEFT(e.target, 54), '|', e.path)", 'COUNT(*)', "e.type = 'outbound'"],
         'clicks.cta' => ['event', 'e.target', 'COUNT(*)', "e.type = 'click'"],
         'clicks.outbound' => ['event', 'e.target', 'COUNT(*)', "e.type = 'outbound'"],
         'scroll.path' => ['event', "CONCAT(e.value, '|', e.path)", 'COUNT(*)', "e.type = 'scroll'"],
@@ -59,6 +72,12 @@ final class Metrics
         'forms.start' => ['event', 'e.target', 'COUNT(DISTINCT e.session_id)', "e.type = 'form_start'"],
         'forms.submit' => ['event', 'e.target', 'COUNT(DISTINCT e.session_id)', "e.type = 'form_submit'"],
         'forms.abandon' => ['special', '', ''],
+    ];
+
+    private const SOURCES = [
+        'session' => 'analytics_session s',
+        'event' => 'analytics_event e',
+        'visit_event' => 'analytics_event e JOIN analytics_session s ON s.id = e.session_id',
     ];
 
     public function __construct(private readonly PDO $pdo)
@@ -101,6 +120,33 @@ final class Metrics
     public function total(string $pair, string $from, string $to, ?string $site): int
     {
         return $this->counts($pair, $from, $to, $site)[''] ?? 0;
+    }
+
+    /**
+     * A pair's counts per day, for the given keys only.
+     *
+     * @param non-empty-list<string> $keys
+     * @return array<string, int> day → count
+     */
+    public function byDay(string $pair, array $keys, string $from, string $to, string $site): array
+    {
+        [$source, $key, $agg] = self::DEFS[$pair];
+        [$metric, $dim] = explode('.', $pair, 2);
+        $in = implode(', ', array_fill(0, count($keys), '?'));
+        $boundary = $this->rolledThrough() ?? '1000-01-01';
+        $alias = $source === 'session' ? 's' : 'e';
+        $stmt = $this->pdo->prepare(
+            "SELECT day, SUM(count) FROM analytics_daily WHERE metric = ? AND dim = ? AND site = ? AND day BETWEEN ? AND ? AND dkey IN ({$in}) GROUP BY day"
+            . " UNION ALL SELECT {$alias}.day, {$agg} FROM " . self::SOURCES[$source]
+            . " WHERE {$alias}.site = ? AND {$alias}.day BETWEEN ? AND ? AND {$alias}.day > ? AND {$key} IN ({$in})"
+            . (isset(self::DEFS[$pair][3]) ? ' AND ' . self::DEFS[$pair][3] : '') . " GROUP BY {$alias}.day",
+        );
+        $stmt->execute([$metric, $dim, $site, $from, $to, ...$keys, $site, $from, $to, $boundary, ...$keys]);
+        $out = [];
+        foreach ($stmt->fetchAll(PDO::FETCH_NUM) as [$day, $count]) {
+            $out[substr((string) $day, 0, 10)] = (int) $count;
+        }
+        return $out;
     }
 
     /** The last day whose raw rows were folded into totals, or null. */
@@ -194,7 +240,7 @@ final class Metrics
         [$table, $key, $agg] = $def;
         $where = $def[3] ?? null;
         $alias = $table === 'session' ? 's' : 'e';
-        $sql = "SELECT {$key} AS k, {$agg} AS c FROM analytics_{$table} {$alias}"
+        $sql = "SELECT {$key} AS k, {$agg} AS c FROM " . self::SOURCES[$table]
             . " WHERE {$alias}.day BETWEEN :from AND :to"
             . ($site !== null ? " AND {$alias}.site = :site" : '')
             . ($where !== null ? " AND {$where}" : '')

@@ -12,6 +12,8 @@ export const SITES: ReadonlyArray<{ key: string; label: string }> = [
 
 export interface Filter {
   site: string;
+  /** Instead of `site`: the public host, which is what other panel lists link with. */
+  host?: string;
   from: string;
   to: string;
 }
@@ -52,9 +54,39 @@ export function defaultFilter(): Filter {
   return { site: "", from: addDays(to, -29), to };
 }
 
+/** What the address of `/statistik` selects. */
+export interface View {
+  filter: Filter;
+  tab: string;
+  /** Set: the detail view of this page. */
+  path: string;
+}
+
+const isDay = (v: string | null): v is string => /^\d{4}-\d{2}-\d{2}$/.test(v ?? "");
+
+export function readView(search: string): View {
+  const q = new URLSearchParams(search);
+  const base = defaultFilter();
+  const from = q.get("from");
+  const to = q.get("to");
+  const site = q.get("site") ?? "";
+  const filter: Filter = {
+    site: SITES.some((s) => s.key === site) ? site : "",
+    ...(isDay(from) && isDay(to) && from <= to ? { from, to } : { from: base.from, to: base.to }),
+  };
+  const host = q.get("host");
+  if (host && !filter.site) filter.host = host;
+  return { filter, tab: q.get("tab") ?? "", path: q.get("path") ?? "" };
+}
+
+export const pageHref = (f: Filter, path: string): string => `/statistik?${query(f)}&${new URLSearchParams({ path })}`;
+
+export const siteLabel = (key: string): string => SITES.find((s) => s.key === key)?.label ?? key;
+
 export function query(f: Filter): string {
   const q = new URLSearchParams({ from: f.from, to: f.to });
   if (f.site) q.set("site", f.site);
+  else if (f.host) q.set("host", f.host);
   return q.toString();
 }
 
@@ -65,8 +97,8 @@ export type Loaded<T> = { state: "loading" } | { state: "error"; message: string
  * the island shows in-flow — never an empty list, which would read as "no
  * visitors" while the API is simply down.
  */
-export async function loadReport<T>(name: string, f: Filter | null): Promise<Loaded<T>> {
-  const path = f ? `/analytics/${name}?${query(f)}` : `/analytics/${name}`;
+export async function loadReport<T>(name: string, f: Filter | null, extra = ""): Promise<Loaded<T>> {
+  const path = f ? `/analytics/${name}?${query(f)}${extra && `&${extra}`}` : `/analytics/${name}`;
   const res = await apiFetch(path).catch(() => null);
   if (res === null) return { state: "error", message: "Die API ist nicht erreichbar." };
   if (res.status === 401 || res.status === 403) {
@@ -95,8 +127,9 @@ export function duration(ms: number | null | undefined): string {
   if (ms === null || ms === undefined) return "–";
   const s = Math.round(ms / 1000);
   if (s < 60) return `${s} s`;
+  const pad = (n: number) => String(n).padStart(2, "0");
   const m = Math.floor(s / 60);
-  return `${m}:${String(s % 60).padStart(2, "0")} min`;
+  return m < 60 ? `${m}:${pad(s % 60)} min` : `${Math.floor(m / 60)}:${pad(m % 60)} h`;
 }
 
 /** Relative change against the previous period, or null when there is no base. */

@@ -48,7 +48,20 @@ final class AnalyticsDatabaseTest extends TestCase
         foreach (['analytics_event', 'analytics_session', 'analytics_daily', 'analytics_rate', 'analytics_phinxlog'] as $t) {
             $this->pdo->exec("DROP TABLE IF EXISTS {$t}");
         }
-        preg_match('/dbname=([^;]+)/', $dsn, $m);
+        $this->migrate();
+
+        $this->c = new TestContainer();
+        $this->c->set(PDO::class, $this->pdo);
+        $this->c->set(Metrics::class, fn () => new Metrics($this->pdo));
+        $this->c->set(Collector::class, fn () => new Collector($this->pdo));
+        $this->c->set(Reports::class, fn ($c) => new Reports($c->get(Metrics::class)));
+        $this->c->set(Maintenance::class, fn ($c) => new Maintenance($this->pdo, $c->get(Metrics::class)));
+        $this->c->set(GeoIp::class, new GeoIp(sys_get_temp_dir() . '/tds-analytics-none'));
+    }
+
+    private function migrate(): void
+    {
+        preg_match('/dbname=([^;]+)/', (string) getenv('TDS_TEST_DB_DSN'), $m);
         $config = new Config([
             'paths' => ['migrations' => __DIR__ . '/../db/migrations'],
             'environments' => [
@@ -58,14 +71,6 @@ final class AnalyticsDatabaseTest extends TestCase
             ],
         ]);
         (new Manager($config, new StringInput(' '), new NullOutput()))->migrate('test');
-
-        $this->c = new TestContainer();
-        $this->c->set(PDO::class, $this->pdo);
-        $this->c->set(Metrics::class, fn () => new Metrics($this->pdo));
-        $this->c->set(Collector::class, fn () => new Collector($this->pdo));
-        $this->c->set(Reports::class, fn ($c) => new Reports($c->get(Metrics::class)));
-        $this->c->set(Maintenance::class, fn ($c) => new Maintenance($this->pdo, $c->get(Metrics::class)));
-        $this->c->set(GeoIp::class, new GeoIp(sys_get_temp_dir() . '/tds-analytics-none'));
     }
 
     private static function uuid(int $n): string
@@ -78,7 +83,7 @@ final class AnalyticsDatabaseTest extends TestCase
     {
         $body = json_encode(['v' => 1, 'site' => $site, 'lang' => 'de', 'vid' => self::uuid($visitor),
             'sid' => self::uuid(1000 + $session), 'ret' => false, 'events' => $events] + $extra, JSON_THROW_ON_ERROR);
-        $host = ['landing' => 'tracht-digital.de', 'blog' => 'blog.tracht-digital.de'][$site];
+        $host = ['landing' => 'tracht-digital.de', 'blog' => 'blog.tracht-digital.de', 'shop' => 'shop.tracht-digital.de'][$site];
         $req = (new ServerRequestFactory())->createServerRequest('POST', '/analytics/collect', ['REMOTE_ADDR' => self::IP])
             ->withBody((new StreamFactory())->createStream($body))
             ->withHeader('Origin', "https://{$host}")
@@ -109,7 +114,7 @@ final class AnalyticsDatabaseTest extends TestCase
         self::assertSame('search', $s['channel']);
         self::assertSame('mobile', $s['device']);
         self::assertSame('ios', $s['os']);
-        self::assertSame(3, $this->rows('analytics_event'));
+        self::assertSame(4, $this->rows('analytics_event'));
 
         // Nothing anywhere in the visit's rows holds the address or the UA.
         $dump = json_encode([
@@ -203,7 +208,10 @@ final class AnalyticsDatabaseTest extends TestCase
             ['t' => 'form_start', 'p' => '/', 'k' => 'contact'],
             ['t' => 'form_field', 'p' => '/', 'k' => 'contact', 'f' => 'email'],
         ], $old, ['ref' => 'www.linkedin.com']);
-        $this->send(2, 2, [['t' => 'pageview', 'p' => '/'], ['t' => 'pageview', 'p' => '/preise']], $old);
+        $this->send(2, 2, [
+            ['t' => 'pageview', 'p' => '/'], ['t' => 'exit', 'p' => '/', 'n' => 4000], ['t' => 'pageview', 'p' => '/preise'],
+            ['t' => 'scroll', 'p' => '/', 'n' => 50], ['t' => 'section', 'p' => '/', 'k' => 'contact'],
+        ], $old);
         $this->send(3, 3, [['t' => 'pageview', 'p' => '/heute']], $now);
 
         $day = Clock::day($old);
@@ -215,7 +223,9 @@ final class AnalyticsDatabaseTest extends TestCase
             $r->forms($day, $today, null),
             $r->clicks($day, $today, null),
             $r->sources($day, $today, null),
+            $r->page($day, $today, 'landing', '/'),
         ];
+        self::assertSame(4000, $before[5]['totals']['avgTimeMs']);
 
         $m = new Maintenance($this->pdo, new Metrics($this->pdo));
         self::assertTrue($m->claim($now));
@@ -233,6 +243,7 @@ final class AnalyticsDatabaseTest extends TestCase
             $r->forms($day, $today, null),
             $r->clicks($day, $today, null),
             $r->sources($day, $today, null),
+            $r->page($day, $today, 'landing', '/'),
         ];
         self::assertEquals($before, $after);
 
@@ -258,6 +269,82 @@ final class AnalyticsDatabaseTest extends TestCase
 
         $bad = AnalyticsModule::reads($this->c, $req->withQueryParams([]), new Response(), $now);
         self::assertSame(400, $bad->getStatusCode());
+    }
+
+    public function testOnePageAcrossVisitsAndSpellings(): void
+    {
+        $now = time();
+        $this->send(1, 1, [
+            ['t' => 'pageview', 'p' => '/preise'], ['t' => 'exit', 'p' => '/preise', 'n' => 10000],
+            // The tab came back: a second exit of the same visit adds time, not a reader.
+            ['t' => 'exit', 'p' => '/preise', 'n' => 20000],
+            ['t' => 'scroll', 'p' => '/preise', 'n' => 25], ['t' => 'section', 'p' => '/preise', 'k' => 'faq'],
+            ['t' => 'click', 'p' => '/preise', 'k' => 'pricing-cta'],
+        ], $now, ['ref' => 'www.google.de']);
+        $this->send(2, 2, [['t' => 'pageview', 'p' => '/preise/'], ['t' => 'exit', 'p' => '/preise/', 'n' => 50000], ['t' => 'pageview', 'p' => '/']], $now);
+        // Seen, but no time reported.
+        $this->send(3, 3, [['t' => 'pageview', 'p' => '/preise']], $now);
+        $this->send(4, 4, [['t' => 'pageview', 'p' => '/preise']], $now, [], 'blog');
+
+        $today = Clock::day($now);
+        $page = (new Reports(new Metrics($this->pdo)))->page($today, $today, 'landing', '/preise/');
+
+        self::assertSame('/preise', $page['path']);
+        self::assertSame('https://tracht-digital.de/preise', $page['url']);
+        self::assertSame(3, $page['totals']['pageviews']);
+        self::assertSame(3, $page['totals']['visits']);
+        self::assertSame(2, $page['totals']['timed']);
+        self::assertSame(40000, $page['totals']['avgTimeMs']);
+        self::assertSame([1, 2], [$page['rank'], $page['ranked']]);
+        self::assertSame([['day' => $today, 'visits' => 3, 'pageviews' => 3]], $page['series']);
+        self::assertSame(0.3333, $page['reached']['25']);
+        self::assertSame([['key' => 'faq', 'count' => 1, 'share' => 0.3333]], $page['sections']);
+        self::assertContains(['key' => 'search', 'count' => 1], $page['channel']);
+        self::assertSame([['key' => 'pricing-cta', 'count' => 1]], $page['cta']);
+
+        $none = (new Reports(new Metrics($this->pdo)))->page($today, $today, 'landing', '/nie-besucht');
+        self::assertNull($none['rank']);
+        self::assertNull($none['totals']['avgTimeMs'], 'no measured time is no time of zero');
+    }
+
+    public function testTheRankingKeepsSitesApartAndNeedsReadersForTime(): void
+    {
+        $now = time();
+        foreach ([1, 2, 3] as $n) {
+            $this->send($n, $n, [['t' => 'pageview', 'p' => '/'], ['t' => 'exit', 'p' => '/', 'n' => 5000]], $now);
+        }
+        $this->send(4, 4, [['t' => 'pageview', 'p' => '/'], ['t' => 'exit', 'p' => '/', 'n' => 900000]], $now, [], 'blog');
+
+        $today = Clock::day($now);
+        $r = new Reports(new Metrics($this->pdo));
+        $views = $r->pages($today, $today, null)['pages'];
+        self::assertSame([['landing', 3], ['blog', 1]], array_map(static fn (array $p): array => [$p['site'], $p['pageviews']], $views));
+        self::assertSame(['landing'], array_column($r->pages($today, $today, null, 'time')['pages'], 'site'), 'one forgotten tab is no ranking');
+        $one = $r->pages($today, $today, null, 'views', 1);
+        self::assertSame([1, 2], [count($one['pages']), $one['total']]);
+    }
+
+    public function testAnOrderTokenIsNeverStored(): void
+    {
+        $now = time();
+        $token = str_repeat('ab', 16);
+        $this->send(1, 1, [['t' => 'pageview', 'p' => "/bestellung/{$token}"], ['t' => 'exit', 'p' => "/en/order/{$token}/", 'n' => 1000]], $now, [], 'shop');
+        self::assertSame(['/bestellung/*', '/en/order/*'], $this->pdo->query('SELECT path FROM analytics_event ORDER BY id')->fetchAll(PDO::FETCH_COLUMN));
+        self::assertSame('/bestellung/*', $this->pdo->query('SELECT entry_path FROM analytics_session')->fetchColumn());
+    }
+
+    public function testTheMigrationRemovesStoredOrderTokensAndKeepsTheCounts(): void
+    {
+        $day = Clock::day(time());
+        $insert = $this->pdo->prepare('INSERT INTO analytics_daily (day, site, metric, dim, dkey, count) VALUES (?, ?, ?, ?, ?, ?)');
+        foreach ([['pageviews', '/bestellung/aa', 2], ['pageviews', '/bestellung/bb', 3], ['scroll', '25|/bestellung/aa', 1], ['sections', '/en/order/aa#faq', 1], ['pageviews', '/produkt/x', 7]] as [$metric, $key, $count]) {
+            $insert->execute([$day, 'shop', $metric, 'path', $key, $count]);
+        }
+        $this->pdo->exec('DELETE FROM analytics_phinxlog WHERE version = 20261009000005');
+        $this->migrate();
+
+        $rows = $this->pdo->query('SELECT dkey, count FROM analytics_daily ORDER BY dkey')->fetchAll(PDO::FETCH_KEY_PAIR);
+        self::assertEquals(['/bestellung/*' => 5, '/en/order/*#faq' => 1, '/produkt/x' => 7, '25|/bestellung/*' => 1], $rows);
     }
 
     public function testForgetErasesOneVisitorsRawRows(): void
