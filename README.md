@@ -18,7 +18,8 @@ who agreed to the consent category „Statistik“.
 Per visit: a random visitor id (30 days in the browser), entry/exit page, page count, engaged
 time, referrer host, UTM tags, country (from a local DB-IP Lite file), device class, browser
 and OS family, language. Per event: path, CTA name, outbound host, scroll milestone, section
-id, form and field **name**. No IP address, no user agent, no form content.
+id, form and field **name**, engaged time per page. A shop order page is stored without its
+token (`/bestellung/*`). No IP address, no user agent, no form content.
 
 Raw rows are kept 90 days (configurable), then folded into anonymous day totals.
 

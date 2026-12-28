@@ -62,6 +62,16 @@ final class AnalyticsModuleTest extends TestCase
         }
     }
 
+    public function testAPageReportNeedsAMeasuredSiteAndAPath(): void
+    {
+        $app = $this->app($this->user(true, ['analytics:read']));
+        foreach (['site=blog' => 400, 'path=/preise' => 400, 'host=fremd.example&path=/preise' => 404] as $query => $status) {
+            parse_str($query, $params);
+            $req = (new ServerRequestFactory())->createServerRequest('GET', '/analytics/page')->withQueryParams($params);
+            self::assertSame($status, $app->handle($req)->getStatusCode(), $query);
+        }
+    }
+
     public function testAMalformedBeaconIsA400(): void
     {
         $res = $this->app($this->user(false))->handle($this->post('/analytics/collect', '{"v":2}'));

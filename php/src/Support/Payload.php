@@ -125,7 +125,7 @@ final class Payload
     }
 
     /** A path, nothing else: no scheme, no host, no query, no fragment. */
-    private static function path(mixed $v): ?string
+    public static function path(mixed $v): ?string
     {
         if (!is_string($v) || $v === '' || $v[0] !== '/' || str_starts_with($v, '//')) {
             return null;
@@ -134,7 +134,7 @@ final class Payload
         if (preg_match('/[\x00-\x1f\s]/', $v) === 1) {
             return null;
         }
-        return substr($v, 0, 200);
+        return substr(Paths::withoutToken($v), 0, 200);
     }
 
     private static function host(mixed $v): ?string

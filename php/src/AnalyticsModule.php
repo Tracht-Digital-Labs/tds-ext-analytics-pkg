@@ -52,7 +52,10 @@ final class AnalyticsModule extends AbstractModule implements ApiDocSource, Site
     /** Requests per minute per IP, both public routes together. */
     private const RATE_PER_MINUTE = 120;
 
-    public const REPORTS = ['overview', 'pages', 'scroll', 'sources', 'clicks', 'forms', 'summary'];
+    public const REPORTS = ['overview', 'pages', 'page', 'scroll', 'sources', 'clicks', 'forms', 'summary'];
+
+    /** Orders of the page ranking. */
+    private const SORTS = ['views', 'time', 'entries'];
 
     /** Longest window a report covers, in days. */
     private const MAX_SPAN = 400;
@@ -279,6 +282,19 @@ final class AnalyticsModule extends AbstractModule implements ApiDocSource, Site
         $q = $req->getQueryParams();
         $today = Clock::day(time());
         $site = is_string($q['site'] ?? null) && Sites::isSite($q['site']) ? $q['site'] : null;
+        // A list in the panel knows the address its entries live on, not our site ids.
+        if (is_string($q['host'] ?? null)) {
+            $site = Sites::forHost($q['host'], self::setting($c, 'extra_hosts', ''));
+            if ($site === null) {
+                return self::json($res, ['error' => 'Diese Site wird nicht gemessen.'], 404);
+            }
+        }
+        $path = Payload::path($q['path'] ?? null);
+        if ($name === 'page' && ($site === null || $path === null)) {
+            return self::json($res, ['error' => 'Site und Seitenpfad fehlen.'], 400);
+        }
+        $sort = in_array($q['sort'] ?? null, self::SORTS, true) ? $q['sort'] : 'views';
+        $limit = max(1, min(1000, (int) ($q['limit'] ?? 50)));
         $to = Clock::parseDay($q['to'] ?? null) ?? $today;
         $from = Clock::parseDay($q['from'] ?? null) ?? Clock::addDays($to, -29);
         if ($to > $today) {
@@ -297,7 +313,8 @@ final class AnalyticsModule extends AbstractModule implements ApiDocSource, Site
             $reports = $c->get(Reports::class);
             $data = match ($name) {
                 'overview' => $reports->overview($from, $to, $site),
-                'pages' => $reports->pages($from, $to, $site),
+                'pages' => $reports->pages($from, $to, $site, $sort, $limit),
+                'page' => $reports->page($from, $to, (string) $site, (string) $path),
                 'scroll' => $reports->scroll($from, $to, $site),
                 'sources' => $reports->sources($from, $to, $site),
                 'clicks' => $reports->clicks($from, $to, $site),

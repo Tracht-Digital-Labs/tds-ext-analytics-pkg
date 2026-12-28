@@ -10,16 +10,17 @@ declare(strict_types=1);
 
 $range = [
     ['in' => 'query', 'name' => 'site', 'description' => '`landing`, `blog`, `tools`, `auth` oder `shop`; leer = alle Sites.'],
+    ['in' => 'query', 'name' => 'host', 'description' => 'Statt `site`: der Host der Site, z. B. `blog.tracht-digital.de`. 404, wenn er nicht gemessen wird.'],
     ['in' => 'query', 'name' => 'from', 'description' => 'Erster Tag (`YYYY-MM-DD`, Europe/Berlin). Standard: 29 Tage vor `to`.'],
     ['in' => 'query', 'name' => 'to', 'description' => 'Letzter Tag (`YYYY-MM-DD`). Standard: heute; höchstens 400 Tage Spanne.'],
 ];
-$report = static fn (string $pattern, string $summary, string $body): array => [
+$report = static fn (string $pattern, string $summary, string $body, array $params = []): array => [
     'method' => 'GET',
     'pattern' => $pattern,
     'tag' => 'Auswertung',
     'summary' => $summary,
     'permission' => 'analytics:read',
-    'params' => $range,
+    'params' => [...$range, ...$params],
     'responses' => [
         ['status' => 200, 'description' => $body],
         ['status' => 503, 'description' => 'Datenbank nicht erreichbar.'],
@@ -84,7 +85,23 @@ return [
         ],
     ],
     $report('/analytics/overview', 'Kennzahlen, Vorperiode und Tagesverlauf', '`{totals, previous, series[], range}`'),
-    $report('/analytics/pages', 'Seiten mit Einstiegen, Ausstiegen, Ausstiegs- und Absprungrate', '`{pages[]}`'),
+    $report(
+        '/analytics/pages',
+        'Rangliste der Seiten: Aufrufe, Besuche, Verweildauer, Ein- und Ausstiege',
+        '`{pages[{site, path, pageviews, previousPageviews, visits, timed, timeMs, avgTimeMs, entries, exits, exitRate, bounceRate}], total, sort, minTimed}`. `avgTimeMs` ist `null` ohne gemessene Zeit.',
+        [
+            ['in' => 'query', 'name' => 'sort', 'description' => '`views` (Standard), `time` (Ø Verweildauer, erst ab `minTimed` Besuchen mit gemessener Zeit) oder `entries`.'],
+            ['in' => 'query', 'name' => 'limit', 'description' => 'Höchstens so viele Seiten (1–1000, Standard 50).'],
+        ],
+    ),
+    $report(
+        '/analytics/page',
+        'Eine Seite im Detail: Kennzahlen, Vorperiode, Rang, Tagesverlauf, Herkunft, Lesetiefe, Klicks',
+        '`{path, url, range, totals, previous, rank, ranked, series[], reached, sections[], channel[], ref[], country[], device[], cta[], outbound[]}`. `site` (oder `host`) und `path` sind Pflicht, sonst 400.',
+        [
+            ['in' => 'query', 'name' => 'path', 'description' => 'Pflicht: Pfad der Seite, z. B. `/leistungen/webauftritt`. Mit und ohne Schrägstrich am Ende ist dieselbe Seite.'],
+        ],
+    ),
     $report('/analytics/scroll', 'Scrolltiefe und erreichte Abschnitte je Seite', '`{pages[{path, reached, sections[]}]}`'),
     $report('/analytics/sources', 'Herkunft: Kanal, Verweis, UTM, Land, Gerät, Browser, OS, Sprache', '`{channel[], ref[], …}`'),
     $report('/analytics/clicks', 'Klicks auf markierte Schaltflächen und ausgehende Links', '`{cta[], outbound[]}`'),

@@ -4,6 +4,8 @@ declare(strict_types=1);
 namespace Tds\Ext\Analytics\Domain;
 
 use Tds\Ext\Analytics\Support\Clock;
+use Tds\Ext\Analytics\Support\Paths;
+use Tds\Ext\Analytics\Support\Sites;
 
 /**
  * The dashboard's payloads, assembled from {@see Metrics} pairs. No SQL here:
@@ -13,6 +15,14 @@ final class Reports
 {
     private const TOP = 50;
 
+    /** Visits with a measured time a page needs in the ranking by time: one forgotten tab is not a favourite. */
+    private const MIN_TIMED = 3;
+
+    private const EMPTY_ROW = [
+        'pageviews' => 0, 'visits' => 0, 'timed' => 0, 'timeMs' => 0, 'avgTimeMs' => null,
+        'entries' => 0, 'exits' => 0, 'exitRate' => null, 'bounceRate' => null,
+    ];
+
     public function __construct(private readonly Metrics $metrics)
     {
     }
@@ -21,9 +31,7 @@ final class Reports
     public function overview(string $from, string $to, ?string $site): array
     {
         $now = $this->totals($from, $to, $site);
-        $span = (int) ((new \DateTimeImmutable($to))->diff(new \DateTimeImmutable($from))->days) + 1;
-        $prevTo = Clock::addDays($from, -1);
-        $prevFrom = Clock::addDays($prevTo, -($span - 1));
+        [$prevFrom, $prevTo] = self::previous($from, $to);
         $prev = $this->totals($prevFrom, $prevTo, $site);
 
         return [
@@ -45,34 +53,79 @@ final class Reports
         ];
     }
 
-    /** @return array<string, mixed> */
-    public function pages(string $from, string $to, ?string $site): array
+    /**
+     * The ranking: one row per site and page, best first.
+     *
+     * @return array<string, mixed>
+     */
+    public function pages(string $from, string $to, ?string $site, string $sort = 'views', int $limit = self::TOP): array
     {
-        $views = $this->metrics->counts('pageviews.path', $from, $to, $site);
-        $entries = $this->metrics->counts('entries.path', $from, $to, $site);
-        $exits = $this->metrics->counts('exits.path', $from, $to, $site);
-        $bounces = $this->metrics->counts('bounces.path', $from, $to, $site);
-
-        $paths = array_unique(array_merge(array_keys($views), array_keys($entries)));
+        [$prevFrom, $prevTo] = self::previous($from, $to);
         $rows = [];
-        foreach ($paths as $path) {
-            if ($path === '') {
-                continue;
+        foreach ($site !== null ? [$site] : array_keys(Sites::ALL) as $s) {
+            $before = $this->perPath('pageviews.path', $prevFrom, $prevTo, $s);
+            foreach ($this->pageRows($from, $to, $s) as $path => $row) {
+                $rows[] = ['site' => $s, 'path' => (string) $path, ...$row, 'previousPageviews' => $before[$path] ?? 0];
             }
-            $pv = $views[$path] ?? 0;
-            $en = $entries[$path] ?? 0;
-            $ex = $exits[$path] ?? 0;
-            $rows[] = [
-                'path' => (string) $path,
-                'pageviews' => $pv,
-                'entries' => $en,
-                'exits' => $ex,
-                'exitRate' => $pv > 0 ? round($ex / $pv, 4) : null,
-                'bounceRate' => $en > 0 ? round(($bounces[$path] ?? 0) / $en, 4) : null,
-            ];
         }
-        usort($rows, static fn (array $a, array $b): int => $b['pageviews'] <=> $a['pageviews'] ?: $b['entries'] <=> $a['entries']);
-        return ['pages' => array_slice($rows, 0, self::TOP)];
+        $rows = self::ranked($rows, $sort);
+        return ['pages' => array_slice($rows, 0, $limit), 'total' => count($rows), 'sort' => $sort, 'minTimed' => self::MIN_TIMED];
+    }
+
+    /**
+     * Everything about one page.
+     *
+     * @return array<string, mixed>
+     */
+    public function page(string $from, string $to, string $site, string $path): array
+    {
+        $path = Paths::canonical($path);
+        [$prevFrom, $prevTo] = self::previous($from, $to);
+        $all = $this->pageRows($from, $to, $site);
+        $now = $all[$path] ?? self::EMPTY_ROW;
+
+        $ranked = self::ranked(array_map(static fn (string|int $p, array $r): array => ['path' => (string) $p, ...$r], array_keys($all), $all), 'views');
+        $position = array_search($path, array_column($ranked, 'path'), true);
+
+        $spellings = $path === '/' ? ['/'] : [$path, $path . '/'];
+        $views = $this->metrics->byDay('pageviews.path', $spellings, $from, $to, $site);
+        $visits = $this->metrics->byDay('visits.path', $spellings, $from, $to, $site);
+        $series = [];
+        for ($d = $from; $d <= $to; $d = Clock::addDays($d, 1)) {
+            $series[] = ['day' => $d, 'visits' => $visits[$d] ?? 0, 'pageviews' => $views[$d] ?? 0];
+        }
+
+        $of = fn (string $pair): array => self::list($this->valuesOf($pair, $path, $from, $to, $site), 15);
+        $depth = $this->valuesOf('scroll.path', $path, $from, $to, $site);
+        $share = static fn (int $count): float => $now['pageviews'] > 0 ? round(min(1, $count / $now['pageviews']), 4) : 0.0;
+        $sections = $this->metrics->counts('sections.path', $from, $to, $site);
+        $reached = [];
+        foreach ($sections as $key => $count) {
+            [$p, $id] = array_pad(explode('#', (string) $key, 2), 2, '');
+            if (Paths::canonical($p) === $path) {
+                $reached[$id] = ($reached[$id] ?? 0) + $count;
+            }
+        }
+        arsort($reached);
+
+        return [
+            'path' => $path,
+            'url' => Sites::originOf($site) . $path,
+            'range' => ['from' => $from, 'to' => $to, 'previousFrom' => $prevFrom, 'previousTo' => $prevTo],
+            'totals' => $now,
+            'previous' => $this->pageRows($prevFrom, $prevTo, $site)[$path] ?? self::EMPTY_ROW,
+            'rank' => $position === false ? null : $position + 1,
+            'ranked' => count($ranked),
+            'series' => $series,
+            'reached' => array_combine(['25', '50', '75', '100'], array_map(static fn (int $m): float => $share($depth[$m] ?? 0), [25, 50, 75, 100])),
+            'sections' => array_map(static fn (array $s): array => [...$s, 'share' => $share($s['count'])], self::list($reached, 25)),
+            'channel' => $of('channel.path'),
+            'ref' => $of('ref.path'),
+            'country' => $of('country.path'),
+            'device' => $of('device.path'),
+            'cta' => $of('cta.path'),
+            'outbound' => $of('outbound.path'),
+        ];
     }
 
     /** @return array<string, mixed> */
@@ -159,6 +212,84 @@ final class Reports
         }
         usort($rows, static fn (array $a, array $b): int => $b['started'] <=> $a['started']);
         return ['forms' => $rows];
+    }
+
+    /** @return array<string, array<string, int|float|null>> path → its numbers */
+    private function pageRows(string $from, string $to, string $site): array
+    {
+        $of = fn (string $pair): array => $this->perPath($pair, $from, $to, $site);
+        $views = $of('pageviews.path');
+        $visits = $of('visits.path');
+        $time = $of('duration.path');
+        $timed = $of('timed.path');
+        $entries = $of('entries.path');
+        $exits = $of('exits.path');
+        $bounces = $of('bounces.path');
+
+        $rows = [];
+        foreach (array_keys($views + $entries) as $path) {
+            $pv = $views[$path] ?? 0;
+            $en = $entries[$path] ?? 0;
+            $n = $timed[$path] ?? 0;
+            $rows[$path] = [
+                'pageviews' => $pv,
+                'visits' => $visits[$path] ?? 0,
+                'timed' => $n,
+                'timeMs' => $time[$path] ?? 0,
+                'avgTimeMs' => $n > 0 ? (int) round(($time[$path] ?? 0) / $n) : null,
+                'entries' => $en,
+                'exits' => $exits[$path] ?? 0,
+                'exitRate' => $pv > 0 ? round(($exits[$path] ?? 0) / $pv, 4) : null,
+                'bounceRate' => $en > 0 ? round(($bounces[$path] ?? 0) / $en, 4) : null,
+            ];
+        }
+        return $rows;
+    }
+
+    /** @return array<string, int> canonical path → count */
+    private function perPath(string $pair, string $from, string $to, string $site): array
+    {
+        $out = [];
+        foreach ($this->metrics->counts($pair, $from, $to, $site) as $path => $count) {
+            if ((string) $path !== '') {
+                $path = Paths::canonical((string) $path);
+                $out[$path] = ($out[$path] ?? 0) + $count;
+            }
+        }
+        return $out;
+    }
+
+    /** @return array<string, int> the values of a "value|path" pair on one page */
+    private function valuesOf(string $pair, string $path, string $from, string $to, string $site): array
+    {
+        $out = [];
+        foreach ($this->metrics->counts($pair, $from, $to, $site) as $key => $count) {
+            [$value, $p] = array_pad(explode('|', (string) $key, 2), 2, '');
+            if (Paths::canonical($p) === $path) {
+                $out[$value] = ($out[$value] ?? 0) + $count;
+            }
+        }
+        arsort($out);
+        return $out;
+    }
+
+    /**
+     * @param list<array<string, mixed>> $rows
+     * @return list<array<string, mixed>>
+     */
+    private static function ranked(array $rows, string $sort): array
+    {
+        $by = ['views' => 'pageviews', 'time' => 'avgTimeMs', 'entries' => 'entries'][$sort];
+        $rows = array_filter($rows, static fn (array $r): bool => $sort === 'time' ? $r['timed'] >= self::MIN_TIMED : $r[$by] > 0);
+        usort($rows, static fn (array $a, array $b): int => $b[$by] <=> $a[$by] ?: $b['pageviews'] <=> $a['pageviews'] ?: strcmp($a['path'], $b['path']));
+        return $rows;
+    }
+
+    /** @return array{0: string, 1: string} the equally long window before this one */
+    private static function previous(string $from, string $to): array
+    {
+        $span = (int) ((new \DateTimeImmutable($to))->diff(new \DateTimeImmutable($from))->days) + 1;
+        return [Clock::addDays($from, -$span), Clock::addDays($from, -1)];
     }
 
     /** @return array<string, int|float|null> */
